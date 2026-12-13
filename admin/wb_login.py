@@ -1004,12 +1004,21 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
         account = _merge_account(account, _fetch_account_by_token(cred))
 
     built = build_credential_json(cred, account)
+    built = _refresh_personal_sentinel(built, sess)
     check = validate_credential(built)
     if not check.ok:
         # 自产自检失败 = 上游改了协议，必须报出来而不是把坏数据写进池子。
         raise WbLoginError(f"生成的凭证未通过自检：{check.reason}", step="selfcheck")
 
     _logger.info("wb_login: 登录成功 sid=%s uid=%s", sess.sid[:8], check.meta.get("uid"))
+    # 把归属记一行：出现「个人号登录进来却带着个人版哨兵」时，日志里能直接看到
+    # 是上游下发成这样，而不是我们写错。
+    try:
+        acct = (json.loads(built).get("account") or {})
+        _logger.info("wb_login: 凭证归属 sid=%s type=%s enterpriseId=%r",
+                     sess.sid[:8], acct.get("type"), acct.get("enterpriseId"))
+    except Exception:                       # 日志失败绝不影响登录
+        pass
     return {"credential": built, "meta": check.meta, "raw_token": cred}
 
 
@@ -1054,7 +1063,11 @@ def build_credential_json(token: dict, account: dict) -> str:
     if phone:
         acct["phoneNumber"] = phone
     if account.get("enterpriseId"):
-        acct["enterpriseId"] = str(account["enterpriseId"])
+        # 哨兵值（"personal"）不写进凭证：上游按真企业 ID 做鉴权，
+        # 写进去只会让后续请求被判「企业不存在」。
+        eid = _normalize_enterprise_id(account.get("enterpriseId"))
+        if eid:
+            acct["enterpriseId"] = eid
     if account.get("enterpriseName"):
         acct["enterpriseName"] = str(account["enterpriseName"])
 
@@ -1372,10 +1385,54 @@ def build_credential_from_token(token: dict) -> tuple[str, dict]:
         _logger.warning("wb_login: 取账号信息失败（继续用 token 里的信息）：%s", e)
 
     built = build_credential_json(token, account)
+    built = _refresh_personal_sentinel(built)
     check = validate_credential(built)
     if not check.ok:
         raise WbLoginError(f"生成的凭证未通过自检：{check.reason}", step="selfcheck")
     return built, check.meta
+
+
+#: 上游把「个人版」写进企业字段时的哨兵值（与 converter 的判定同源）。
+_PERSONAL_ENTERPRISE_IDS = frozenset({"personal", "default", "none", "null", "0", "-"})
+
+
+def _normalize_enterprise_id(value: object) -> str:
+    """把上游企业 ID 归成「真 ID 或空串」；`"personal"` 这类哨兵一律清空。"""
+    eid = str(value or "").strip()
+    return "" if eid.lower() in _PERSONAL_ENTERPRISE_IDS else eid
+
+
+def _refresh_personal_sentinel(credential_json: str,
+                               sess: "PhoneLoginSession | None" = None) -> str:
+    """登录刚签发的令牌若带 `enterprise_id: "personal"` 哨兵，强制刷新一次。
+
+    2026-12-13 现场（与 MiraiHub 2026-12-03 同源）：手机号登录拿到的令牌里
+    `enterprise_id` 字面量是 `"personal"`。用它取账号信息 / 同步积分，上游回
+    `10000 enterprise not found`（对话接口则是 `14016 企业尚未激活`）——任何
+    请求头组合、任何路径都一样。同一份 refreshToken 调一次刷新后，新
+    accessToken 立即正常，说明阻断跟着「首次签发」走，不在账号本身。
+
+    所以登录收尾时刷一次：用户不用重新发码，也不会把坏令牌存进号池。
+    刷新失败就保留原凭证（不能因为这一次网络抖动把登录判成失败）。
+    """
+    try:
+        data = json.loads(credential_json or "{}")
+        token = str(((data.get("auth") or {}).get("accessToken")) or "")
+        claims = _decode_jwt_payload(token) or {}
+        if str(claims.get("enterprise_id") or "").strip().lower() not in _PERSONAL_ENTERPRISE_IDS:
+            return credential_json
+
+        from converter import CredentialManager
+
+        cm = CredentialManager.from_json(credential_json)
+        cm.force_refresh()
+        updated = cm.export_json()
+        _logger.info("wb_login: 个人版哨兵令牌已刷新 sid=%s",
+                     (sess.sid[:8] if sess is not None else "-"))
+        return updated
+    except Exception as exc:                # noqa: BLE001 - 刷新失败不影响登录
+        _logger.warning("wb_login: 刷新个人版令牌失败，保留原凭证：%s", exc)
+        return credential_json
 
 
 def start_official_login() -> PhoneLoginSession:
