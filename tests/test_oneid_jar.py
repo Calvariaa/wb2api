@@ -1,8 +1,9 @@
 """OneID jar：加密信封往返 / 落库存取 / 域名分组注入 / 坏数据兜底。"""
 
-import httpx
 import unittest
 
+import httpx
+from cryptography.exceptions import InvalidTag
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -24,8 +25,8 @@ class SecretBoxLiteTests(unittest.TestCase):
         ct = secret_box_lite.encrypt("hello", aad="oneid:42")
         self.assertTrue(ct.startswith("enc:v1:"))
         self.assertEqual(secret_box_lite.decrypt(ct, aad="oneid:42"), "hello")
-        # aad 不匹配必须解不开（防串号）
-        with self.assertRaises(Exception):
+        # aad 不匹配必须解不开（防串号）：AESGCM 层抛 InvalidTag
+        with self.assertRaises(InvalidTag):
             secret_box_lite.decrypt(ct, aad="oneid:43")
 
     def test_idempotent_on_ciphertext_and_empty(self):
