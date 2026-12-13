@@ -163,6 +163,18 @@ def _verify_and_store(sess, code: str, db: Session, account_id: Optional[int] = 
         result = wb_login.verify_sms(sess, code)
     except wb_login.WbLoginError as e:
         raise _fail(e, 502)
+    # jar 捕获：短信验证成功即说明 OneID/console 会话在 sess.client 里活着，
+    # 这是 jar_relogin 的唯一来源（连「入库校验失败」都不该丢）。
+    # 落库失败只告警不阻断 —— jar 缺失的代价是将来少一条重登路径。
+    try:
+        from admin import oneid_jar
+        jar_uid = (result.get("meta") or {}).get("uid") \
+            or wb_login.credential_uid(result.get("credential") or "")
+        n_cookies = oneid_jar.save(db, str(jar_uid or ""), sess.client)
+        if n_cookies:
+            _logger.info("wb_login: 已捕获 OneID jar uid=%s cookies=%d", jar_uid, n_cookies)
+    except Exception:
+        _logger.exception("wb_login: OneID jar 捕获失败（不影响登录结果）")
     out = _store_verified_credential(result["credential"], result["meta"] or {}, db, account_id=account_id)
     out["invitation"] = wb_login.try_bind_invitation(sess, result["credential"])
     return out
