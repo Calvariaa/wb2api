@@ -779,6 +779,10 @@ def _exchange_code_for_session(sess: PhoneLoginSession, code: str) -> None:
     # 会话建立的判据是 cookie，而不是某个响应体。
     names = {c.name for c in sess.client.cookies.jar}
     if not ({"KEYCLOAK_SESSION", "KEYCLOAK_IDENTITY"} & names):
+        _logger.warning(
+            "wb_login: broker 未建立会话 sid=%s final_url=%s status=%s cookies=%s body=%s",
+            sess.sid[:8], str(getattr(resp, "url", "?")), getattr(resp, "status_code", "?"),
+            sorted(names), resp.text[:300])
         raise WbLoginError(
             "未能建立登录会话（上游可能拒绝了本次授权）",
             step="broker_endpoint", upstream=resp.text[:200])
@@ -925,6 +929,8 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
                                "X-TOA-LANG": "zh-CN"}))
     obj = _upstream_json(r)
     if obj.get("errCode"):
+        _logger.warning("wb_login: sms_verify 失败 sid=%s body=%s",
+                        sess.sid[:8], json.dumps(obj, ensure_ascii=False)[:400])
         raise WbLoginError(str(obj.get("errMessage") or "验证码校验失败"),
                            step="sms_verify", upstream=obj)
     # 校验成功后会回一个新的 state_token（实测同值）；以返回值为准更稳。
@@ -943,6 +949,15 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
     if not obj.get("errCode"):
         accounts = obj.get("accounts") or []
         oneid_code = str(obj.get("code") or "")
+        # 上游可能在响应里轮换 state_token（MiraiHub 同款处理）：
+        # 不采纳的话，兜底 select_account 拿旧 token 必撞 E0010072。
+        new_tok = obj.get("state_token")
+        if isinstance(new_tok, str) and new_tok:
+            sess.sms_state_token = new_tok
+    _logger.info("wb_login: accounts sid=%s err=%s code=%s n_acc=%s tok_rotated=%s",
+                 sess.sid[:8], obj.get("errCode"), bool(oneid_code),
+                 len(accounts) if isinstance(accounts, list) else "?",
+                 bool(isinstance(obj.get("state_token"), str) and obj.get("state_token")))
 
     if not oneid_code:
         # 退路：accounts 没给 code 时，用 select_account 再试一次。
@@ -958,9 +973,16 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
             headers=sess._headers({"Content-Type": "application/json"}))
         obj2 = _upstream_json(r)
         if obj2.get("errCode"):
-            raise WbLoginError(
-                str(obj2.get("errMessage") or obj.get("errMessage") or "账号选择失败"),
-                step="account_select", upstream=obj2)
+            _logger.warning("wb_login: select_account 失败 sid=%s body=%s",
+                            sess.sid[:8], json.dumps(obj2, ensure_ascii=False)[:400])
+            code2 = str(obj2.get("errCode") or "")
+            msg2 = str(obj2.get("errMessage") or "账号选择失败")
+            # E0010072/71 = state_token 已被 accounts 消耗或过期：验证码已用掉，
+            # 唯一出路是重新发码 —— 别让用户对着上游英文码猜。
+            if code2 in ("E0010072", "E0010071") or "token" in msg2.lower():
+                raise WbLoginError("账号选择已过期，请重新获取验证码",
+                                   step="account_select", upstream=obj2)
+            raise WbLoginError(msg2, step="account_select", upstream=obj2)
         oneid_code = str(obj2.get("code") or "")
 
     if not oneid_code:
